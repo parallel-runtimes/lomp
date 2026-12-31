@@ -81,9 +81,9 @@ public:
                          : 1 + (unsignedType(base) - unsignedType(end)) /
                                    (0 - unsignedType(incr));
     }
-    // Scale down by the chunk size.
-    count = (count + chunk - 1) / chunk;
-    scale = chunk * incr;
+    // Scale down by the chunk size, rounding up without overflowing.
+    count = count == 0 ? 0 : 1 + (count - 1) / chunk;
+    scale = unsignedType(chunk) * unsignedType(incr);
   }
   auto getCount() const {
     return count;
@@ -93,14 +93,19 @@ public:
   }
 
   // Return user-space versions of the bounds of a chunk.
+  // These use unsigned arithmetic, since intermediate results (e.g., the end of
+  // the last chunk before it is clamped) may not be representable in a signed
+  // loopVarType.
   bool isLastChunk(loopVarType iteration) const {
     return unsignedType(iteration) == (count - 1);
   }
   loopVarType getChunkLower(loopVarType iteration) const {
-    return base + iteration * scale;
+    return unsignedType(base) +
+           unsignedType(iteration) * unsignedType(scale);
   }
   loopVarType getChunkUpper(loopVarType iteration) const {
-    auto chunkEnd = getChunkLower(iteration) + scale - incr;
+    loopVarType chunkEnd = unsignedType(getChunkLower(iteration)) +
+                           unsignedType(scale) - unsignedType(incr);
     debug(Debug(Debug::Loops + 5), "getChunkUpper(%d) initial chunkEnd = %d",
           iteration, chunkEnd);
     if (UNLIKELY(isLastChunk(iteration))) {
@@ -111,7 +116,8 @@ public:
     return chunkEnd;
   }
   loopVarType getStride(loopVarType base, loopVarType end) const {
-    auto res = getChunkUpper(end) - getChunkLower(base) + 1;
+    loopVarType res = unsignedType(getChunkUpper(end)) -
+                      unsignedType(getChunkLower(base)) + 1;
     debug(Debug(Debug::Loops + 5), "getChunkStride(%d,%d) => %u", base, end,
           res);
     return res;

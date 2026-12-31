@@ -17,7 +17,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <vector>
 #include <omp.h>
 
@@ -62,6 +64,10 @@ static struct {
     {0, 99, 1},    {1, 1000, 1}, {1, 3, 1},    {5, 1000, 3},
     {100, 1, -1},  {999, 2, -4}, {7, 7, 1},    {1, 0, 1},
     {10, 1, 3},    {1, 10, -3},
+    // The end of the last chunk is not representable if it is not clamped.
+    {INT32_MAX - 2, INT32_MAX - 2, 1},
+    {INT32_MAX - 100, INT32_MAX, 3},
+    {INT32_MIN + 100, INT32_MIN, -1},
 };
 
 static struct {
@@ -78,14 +84,15 @@ static struct {
 static std::vector<std::atomic<int>> executed(Size);
 static std::atomic<int> outOfRange;
 
-// Execute a chunk of the loop.
-static void execute(int64_t lb, int64_t ub, int64_t incr) {
+// Execute a chunk of the loop; first is the smallest value in the whole loop.
+static void execute(int64_t lb, int64_t ub, int64_t incr, int64_t first) {
   for (auto i = lb; incr > 0 ? i <= ub : i >= ub; i += incr) {
-    if (i + Offset < 0 || i + Offset >= Size) {
+    auto idx = i - first + Offset;
+    if (idx < 0 || idx >= Size) {
       outOfRange++;
       return;
     }
-    executed[i + Offset]++;
+    executed[idx]++;
   }
 }
 
@@ -94,8 +101,8 @@ static bool check(char const * type, char const * name, int lb, int ub,
   int failures = outOfRange;
   bool empty = incr > 0 ? lb > ub : lb < ub;
 
-  for (int i = lb; incr > 0 ? i <= ub : i >= ub; i += incr) {
-    executed[i + Offset]--;
+  for (int64_t i = lb; incr > 0 ? i <= ub : i >= ub; i += incr) {
+    executed[i - std::min(lb, ub) + Offset]--;
   }
   for (auto & e : executed) {
     failures += e != 0;
@@ -117,6 +124,7 @@ static int testType(char const * type) {
 
   for (auto & l : loops) {
     bool empty = l.incr > 0 ? l.lb > l.ub : l.lb < l.ub;
+    int first = std::min(l.lb, l.ub);
 
     for (int chunk : {0, 1, 7}) {
       // Chunks are only meaningful here for the dispatch interface.
@@ -126,9 +134,9 @@ static int testType(char const * type) {
         {
           T lb = l.lb, ub = l.ub, st = 0;
           int32_t last = 0;
-          staticInit(schedStatic, &last, &lb, &ub, &st, l.incr, chunk);
+          staticInit(schedStatic, &last, &lb, &ub, &st, T(l.incr), T(chunk));
           // For an empty loop the bounds are left alone.
-          execute(int32_t(lb), int32_t(ub), l.incr);
+          execute(int32_t(lb), int32_t(ub), l.incr, first);
           lastCount += last != 0;
         }
         failures += check(type, "static_init", l.lb, l.ub, l.incr, chunk,
@@ -146,9 +154,10 @@ static int testType(char const * type) {
           T lb, ub, st;
           int32_t last = 0;
           bool sawLast = false;
-          dispatchInit(s.schedule, l.lb, l.ub, l.incr, chunk);
+          // Use the type of the loop to call the matching entry point.
+          dispatchInit(s.schedule, T(l.lb), T(l.ub), T(l.incr), T(chunk));
           while (dispatchNext(&last, &lb, &ub, &st)) {
-            execute(int32_t(lb), int32_t(ub), l.incr);
+            execute(int32_t(lb), int32_t(ub), l.incr, first);
             sawLast = sawLast || last;
           }
           lastCount += sawLast && !empty;
@@ -161,8 +170,41 @@ static int testType(char const * type) {
   return failures;
 }
 
+// Test loops over (almost) the full range of the type. These have too many
+// iterations to execute them, so only count how many we were given.
+template <typename T>
+static int testLargeLoop(char const * type) {
+  T const lb = std::numeric_limits<T>::min();
+  T const ub = std::numeric_limits<T>::max() - 2;
+  int64_t const expected = int64_t(ub) - int64_t(lb) + 1;
+  int failures = 0;
+
+  for (auto & s : dynamicSchedules) {
+    T chunk = s.schedule == schedStatic ? 0 : T(1) << 30;
+    std::atomic<int64_t> iterations(0);
+#pragma omp parallel
+    {
+      T myLb, myUb, st;
+      int32_t last = 0;
+      dispatchInit(s.schedule, lb, ub, T(1), chunk);
+      while (dispatchNext(&last, &myLb, &myUb, &st)) {
+        iterations += int64_t(myUb) - int64_t(myLb) + 1;
+      }
+    }
+    if (iterations != expected) {
+      printf("%s %s: large loop: %lld iterations instead of %lld "
+             "***FAILED***\n",
+             type, s.name, (long long)iterations, (long long)expected);
+      failures++;
+    }
+  }
+  return failures;
+}
+
 int main(void) {
   int failures = testType<int32_t>("int32_t") + testType<uint32_t>("uint32_t");
+  failures += testLargeLoop<int32_t>("int32_t");
+  failures += testLargeLoop<uint32_t>("uint32_t");
 
   printf("%d failures\n***%s***\n", failures, failures ? "FAILED" : "PASSED");
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
