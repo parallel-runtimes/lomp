@@ -189,7 +189,7 @@ bool canonicalLoop<loopVarType>::forStaticInit(int32_t schedtype,
       }
     }
     *plower = getChunkLower(myBase);
-    *pupper = getChunkUpper(myBase + wholeIters - 1) + extras * incr;
+    *pupper = getChunkUpper(myBase + wholeIters + extras - 1);
     *pstride = count;
     debug(Debug::Loops,
           "%d/%d: forStaticInit(blocked) => lower %d, upper %d, stride %d, "

@@ -14,17 +14,18 @@
 //===----------------------------------------------------------------------===//
 #ifndef LOOPS_H_INCLUDED
 #define LOOPS_H_INCLUDED
+#include <type_traits>
+
 #include "target.h"
 #include "debug.h"
 
 namespace lomp {
-// If we are ony supporting LLVM, it describes all loops for scheduling in
-// the simple, canonical form
+// Clang describes all loops for scheduling in the simple, canonical form
 // for (i = 0; i<=end; i++)
-// Therefore, if we are prepared to have a runtime which will not work with
-// the (pre-LLVM based) Intel compiler, we can hardwire some values as constants
-// allowing the compiler to constant fold out unnecessary operations (such as multiply
-// or divide by one).
+// However, other compilers do not. Flang passes a lower bound of one to
+// __kmpc_dispatch_init_*, and the (pre-LLVM based) Intel compiler passes the
+// user's bounds and increment. Therefore we cannot assume anything about the
+// base or increment here.
 
 // The maximum number of concurrently executing parallel loops, (there
 // can be more than one because of nowait) This affects the amount of
@@ -42,17 +43,10 @@ enum { Max_Concurrent_Loops = 16 };
 template <typename loopVarType>
 class canonicalLoop {
   typedef typename typeTraits_t<loopVarType>::unsigned_t unsignedType;
-#if (ICC_SUPPORTED)
-  // Need to have these as variables. For LLVM only support they can be constants.
-  loopVarType base; /* Initial value */
-  loopVarType incr;
-#else
-  // LLVM always passes loops in canonical form, so these values can be
-  // constant allowing the compiler to fold away expressions involving
-  // them. (Particularly divide by one, or subtract zero).
-  enum : loopVarType { base = 0, incr = 1 };
-#endif
-  loopVarType end;    /* Initial value */
+  typedef typename std::make_signed<loopVarType>::type signedType;
+  loopVarType base;   /* Initial value */
+  loopVarType incr;   /* Increment */
+  loopVarType end;    /* Final value (inclusive) */
   loopVarType scale;  /* Scale factor */
   unsignedType count; /* Number of iterations */
 
@@ -63,35 +57,34 @@ public:
   canonicalLoop(loopVarType b, loopVarType e, loopVarType i, uint32_t chunk) {
     init(b, e, i, chunk);
   }
-#if (ICC_SUPPORTED)
   // Initial form is
   // for (i = b; i<=end; i+= incr) where incr > 0
   // for (i = b; i>=end; i+= incr) where incr < 0
   void init(loopVarType b, loopVarType e, loopVarType i, uint32_t chunk) {
+    // Flang passes a chunk size of zero when no chunk size was specified.
+    if (chunk == 0) {
+      chunk = 1;
+    }
     base = b;
     end = e;
     incr = i;
-    if (incr > 0) {
-      count = 1 + (end - base) / incr;
+    // The increment can be negative even if the loop variable is unsigned.
+    // Compute the count using unsigned arithmetic, since the distance between
+    // the bounds may not be representable in a signed loopVarType.
+    if (signedType(incr) > 0) {
+      count = end < base ? 0
+                         : 1 + (unsignedType(end) - unsignedType(base)) /
+                                   unsignedType(incr);
     }
     else {
-      count = 1 + (base - end) / -incr;
+      count = base < end ? 0
+                         : 1 + (unsignedType(base) - unsignedType(end)) /
+                                   (0 - unsignedType(incr));
     }
     // Scale down by the chunk size.
     count = (count + chunk - 1) / chunk;
     scale = chunk * incr;
   }
-#else
-  // LLVM passes us the canonical form anyway, so we can assume some of
-  // the values and the compiler can fold out divide by 1 and so on.
-  void init(loopVarType, loopVarType e, loopVarType, uint32_t chunk) {
-    end = e;
-    count = end + 1;
-    // Scale down by the chunk size.
-    count = (count + chunk - 1) / chunk;
-    scale = chunk;
-  }
-#endif
   auto getCount() const {
     return count;
   }
@@ -107,7 +100,7 @@ public:
     return base + iteration * scale;
   }
   loopVarType getChunkUpper(loopVarType iteration) const {
-    auto chunkEnd = getChunkLower(iteration) + scale - 1;
+    auto chunkEnd = getChunkLower(iteration) + scale - incr;
     debug(Debug(Debug::Loops + 5), "getChunkUpper(%d) initial chunkEnd = %d",
           iteration, chunkEnd);
     if (UNLIKELY(isLastChunk(iteration))) {
