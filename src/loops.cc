@@ -202,9 +202,9 @@ bool canonicalLoop<loopVarType>::forStaticInit(int32_t schedtype,
     // schedule, but not for the same schedule when invoked (via schedule(runtime) from the
     // dynamic runtime scheduling interface.
     // There we have to return one chunk per call to the dispatch_next function...
-    *pstride = numThreads * scale;
-    *plower = base + me * scale;
-    *pupper = base + (me + 1) * scale - incr;
+    *pstride = unsignedType(numThreads) * unsignedType(scale);
+    *plower = getChunkLower(me);
+    *pupper = getChunkUpper(me);
     if (plastIter) {
       *plastIter = (me == ((count - 1) % numThreads));
     }
@@ -470,7 +470,8 @@ int32_t dynamicLoop::dispatchStaticChunked(Thread * myThread, int32_t * p_last,
   else {
     *p_lb = cl->getChunkLower(myChunk);
     *p_ub = cl->getChunkUpper(myChunk);
-    *p_st = threadCount * cl->getStride(myChunk, myChunk + threadCount);
+    *p_st = typename typeTraits_t<loopVarType>::unsigned_t(threadCount) *
+            cl->getStride(myChunk, myChunk + threadCount);
     if (p_last) {
       *p_last = cl->isLastChunk(myChunk);
     }
